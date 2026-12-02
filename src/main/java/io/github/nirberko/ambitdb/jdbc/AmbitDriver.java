@@ -42,19 +42,68 @@ public final class AmbitDriver implements Driver {
             return null; // JDBC: let another driver try
         }
         ConnectionUrl u = ConnectionUrl.parse(url, info);
+        Client client;
+        try {
+            client = open(u, u.database());
+        } catch (SQLException e) {
+            // No database in the URL and several on the server: start on the first one this user
+            // may open. The connection still shows and reaches all of them (see AmbitConnection).
+            client = firstOpenable(u, e);
+        }
+
+        String user = client.welcome().user();
+        if (u.user() != null && user != null && !u.user().equals(user)) {
+            try {
+                client.close();
+            } catch (IOException ignored) {
+                // closing after a refusal
+            }
+            throw new SQLInvalidAuthorizationSpecException(
+                    "this token belongs to the user '" + user + "', not '" + u.user() + "'", "28000");
+        }
+        return new AmbitConnection(client, u);
+    }
+
+    /** The server's answer when Hello names no database and it has several (server.rs). */
+    private static final java.util.regex.Pattern SEVERAL =
+            java.util.regex.Pattern.compile("several databases; choose one of: (.*?)(?:\\. Hint:.*)?$");
+
+    /**
+     * Opens the first database listed in a "choose one of" refusal that this user may open, or
+     * throws {@code refusal} when it is not one, or none can be opened.
+     */
+    private static Client firstOpenable(ConnectionUrl u, SQLException refusal) throws SQLException {
+        java.util.regex.Matcher m = SEVERAL.matcher(refusal.getMessage() == null ? "" : refusal.getMessage());
+        if ((u.database() != null && !u.database().isEmpty()) || !m.find()) {
+            throw refusal;
+        }
+        for (String name : m.group(1).split(",\\s*")) {
+            if (name.isBlank()) {
+                continue;
+            }
+            try {
+                return open(u, name.trim());
+            } catch (SQLInvalidAuthorizationSpecException notAllowed) {
+                // this user may not open it; try the next one
+            }
+        }
+        throw refusal;
+    }
+
+    /** Opens a session to {@code database} (null or empty: the server's only one) on the URL's server. */
+    static Client open(ConnectionUrl u, String database) throws SQLException {
         Client.Options options = new Client.Options(
                 u.host(),
                 u.port(),
                 CLIENT_NAME,
-                u.database(),
+                database,
                 u.password(),
                 u.tls() ? Tls.context(u.tlsCaFile()) : null,
                 u.tlsVerifyHostname(),
                 u.connectTimeoutMs(),
                 u.socketTimeoutMs());
-        Client client;
         try {
-            client = Client.connect(options);
+            return Client.connect(options);
         } catch (ServerException e) {
             throw explain(e, u);
         } catch (SSLException e) {
@@ -81,18 +130,6 @@ public final class AmbitDriver implements Driver {
             }
             throw Errors.io(e);
         }
-
-        String user = client.welcome().user();
-        if (u.user() != null && user != null && !u.user().equals(user)) {
-            try {
-                client.close();
-            } catch (IOException ignored) {
-                // closing after a refusal
-            }
-            throw new SQLInvalidAuthorizationSpecException(
-                    "this token belongs to the user '" + user + "', not '" + u.user() + "'", "28000");
-        }
-        return new AmbitConnection(client, u);
     }
 
     /** Adds a hint to the errors people meet when setting up a connection. */
@@ -126,7 +163,7 @@ public final class AmbitDriver implements Driver {
     @Override
     public DriverPropertyInfo[] getPropertyInfo(String url, Properties info) {
         return new DriverPropertyInfo[] {
-            property(ConnectionUrl.DATABASE, "", "The database to open. Empty for a server's only database."),
+            property(ConnectionUrl.DATABASE, "", "The database to start on. Empty: the first one you may open. Every database you may open is reachable."),
             property(ConnectionUrl.USER, "", "Your user name. Optional: the token says who you are; when given, it is checked."),
             property(ConnectionUrl.PASSWORD, "", "Your token, from `ambitdb user add`. Empty for a server without users."),
             property(ConnectionUrl.TLS, "false", "true to connect with TLS. Needed by servers started with --tls-cert."),
