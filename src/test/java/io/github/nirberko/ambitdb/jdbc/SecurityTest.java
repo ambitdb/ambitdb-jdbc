@@ -136,12 +136,28 @@ class SecurityTest {
     }
 
     @Test
-    void theDatabaseMustExistAndBeNamedWhenThereAreSeveral() {
-        SQLException none = assertThrows(SQLException.class,
-                () -> DriverManager.getConnection(url("", ""), login("nir", nirToken)));
-        assertEquals("42704", none.getSQLState());
-        assertTrue(none.getMessage().contains("acme, globex") && none.getMessage().contains("Hint"), none.getMessage());
+    void withoutADatabaseAUserStartsOnTheFirstOneTheyMayOpen() throws SQLException {
+        try (Connection c = DriverManager.getConnection(url("", ""), login("nir", nirToken))) {
+            assertEquals("acme", c.getCatalog());
+        }
+        // ci may open acme only: the tree shows only acme, and globex stays closed to it.
+        try (Connection c = DriverManager.getConnection(url("", ""), login("ci", ciToken))) {
+            assertEquals("acme", c.getCatalog());
+            List<String> cats = new ArrayList<>();
+            try (ResultSet rs = c.getMetaData().getCatalogs()) {
+                while (rs.next()) {
+                    cats.add(rs.getString("TABLE_CAT"));
+                }
+            }
+            assertEquals(List.of("acme"), cats);
+            SQLException e = assertThrows(SQLException.class, () -> c.setCatalog("globex"));
+            assertEquals("28000", e.getSQLState());
+            assertEquals("acme", c.getCatalog());
+        }
+    }
 
+    @Test
+    void theDatabaseMustExist() {
         SQLException missing = assertThrows(SQLException.class,
                 () -> DriverManager.getConnection(url("initech", ""), login("nir", nirToken)));
         assertEquals("42704", missing.getSQLState());

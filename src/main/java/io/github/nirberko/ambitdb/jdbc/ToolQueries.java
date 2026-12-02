@@ -12,8 +12,8 @@ import java.util.regex.Pattern;
  *
  * <ul>
  *   <li>{@code select 1}, the keep-alive check: answered with a ping to the server.
- *   <li>{@code SELECT t.* FROM things.key t LIMIT 501}, sent when an entry of the database tree is
- *       opened: run as {@code list things key limit 501}.
+ *   <li>{@code SELECT t.* FROM acme.things.key t LIMIT 501}, sent when an entry of the database
+ *       tree is opened: run as {@code list things key limit 501} on the database {@code acme}.
  * </ul>
  *
  * Anything else is sent as it is, and must be in the AmbitDB query language.
@@ -28,13 +28,16 @@ final class ToolQueries {
 
     /** {@code SELECT [alias.]* FROM [catalog.]things|connections.NAME [[AS] alias] [LIMIT n]}. */
     private static final Pattern BROWSE = Pattern.compile(
-            "(?is)select\\s+(?:[\\w\"]+\\.)?\\*\\s+from\\s+(?:" + NAME + "\\.)?"
-                    + "(\"?)(things|connections)\\1\\.(?:\"((?:[^\"]|\"\")+)\"|([\\w.-]+))"
+            "(?is)select\\s+(?:[\\w\"]+\\.)?\\*\\s+from\\s+(?:(?<db>" + NAME + ")\\.)?"
+                    + "(?<q>\"?)(?<schema>things|connections)\\k<q>\\.(?:\"(?<quoted>(?:[^\"]|\"\")+)\"|(?<plain>[\\w.-]+))"
                     + "(?:\\s+(?:as\\s+)?(?!limit\\b)[\\w\"]+)?"
-                    + "(?:\\s+limit\\s+(\\d+))?(?:\\s+offset\\s+0)?");
+                    + "(?:\\s+limit\\s+(?<limit>\\d+))?(?:\\s+offset\\s+0)?");
 
-    /** One type of thing or kind of connection to list, at most {@code limit} rows (null: all). */
-    record Browse(boolean connections, String label, Long limit) {
+    /**
+     * One type of thing or kind of connection to list, at most {@code limit} rows (null: all), in
+     * the database {@code catalog} (null: the connection's current one).
+     */
+    record Browse(String catalog, boolean connections, String label, Long limit) {
         /** The AmbitDB query; the label travels as parameter $1. */
         String query() {
             return "list " + (connections ? "connections" : "things") + " $1" + (limit == null ? "" : " limit " + limit);
@@ -96,9 +99,13 @@ final class ToolQueries {
         if (!m.matches()) {
             return null;
         }
-        boolean connections = m.group(2).equalsIgnoreCase("connections");
-        String label = m.group(3) != null ? m.group(3).replace("\"\"", "\"") : m.group(4);
-        Long limit = m.group(5) == null ? null : Long.valueOf(m.group(5));
-        return new Browse(connections, label, limit);
+        boolean connections = m.group("schema").equalsIgnoreCase("connections");
+        String label = m.group("quoted") != null ? m.group("quoted").replace("\"\"", "\"") : m.group("plain");
+        Long limit = m.group("limit") == null ? null : Long.valueOf(m.group("limit"));
+        String db = m.group("db");
+        if (db != null && db.startsWith("\"")) {
+            db = db.substring(1, db.length() - 1).replace("\"\"", "\"");
+        }
+        return new Browse(db, connections, label, limit);
     }
 }

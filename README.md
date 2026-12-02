@@ -58,32 +58,42 @@ help
 6. **Options** → **Dialect**: `Generic SQL`.
 7. On the driver's **Options** tab, set **Keep-alive query** to `help` and **Transaction control**
    to **Auto**.
-8. Click **OK**, then **+** → **Data Source** → **AmbitDB**. Fill in host and port, and
-   **Database** when the server has several.
+8. Click **OK**, then **+** → **Data Source** → **AmbitDB**. Fill in host and port. Leave
+   **Database** empty to see every database on the server in one data source, or name one.
 9. If the server has users: **Authentication** → **User & Password**, with your user name and your
    token as the password.
 10. If the server uses TLS: on the **Advanced** tab set `tls` to `true`, and for a self-signed
     certificate set `tlsCaFile` to the path of its `cert.pem`.
 11. **Test Connection**.
-12. Open a console and run `reach from "CI deploy key"`, or `databases` to see the others.
+12. On the **Schemas** tab, tick **All databases** (or the ones you want), so the tree shows them.
+13. Open a console and run `reach from "CI deploy key"`. The console's database switcher (top
+    right) picks the database the console runs on.
 
 What to expect:
 
 - Results appear in the normal grid, with sorting, filtering and export.
 - The server's one-line summary ("CI deploy key reaches 4 things") shows in the output pane as a
   warning.
-- The database tree is empty: AmbitDB has no tables. Write queries in the console.
+- The tree shows each database with two folders: `things`, one entry per type of thing, and
+  `connections`, one entry per kind of connection, each with its count. Opening an entry lists
+  its rows. They are labels to browse, not tables: questions are queries in the console.
 - The editor underlines AmbitDB queries as unknown SQL. They still run.
 
 ## Connection settings
 
 `jdbc:ambitdb://HOST[:PORT][/DATABASE][?name=value&...]`. `jdbc:ambitdb:` alone means
-`localhost:7744` and the server's only database. Settings can also be passed as connection
+`localhost:7744`.
+
+One connection reaches every database the user may open. `DATABASE` is where it starts; without
+it, the connection starts on the first database the user may open. `setCatalog` (DataGrip's
+database switcher) moves later queries to another database: the driver opens a session to it
+the first time and keeps it, since the protocol ties each session to one database. Result sets
+already open keep reading from their own database. Settings can also be passed as connection
 properties (DataGrip's **Advanced** tab), which win over the URL.
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `database` | (the only one) | The database to open; the same as `/DATABASE` in the URL. |
+| `database` | (the first one) | The database to start on; the same as `/DATABASE` in the URL. |
 | `user` | | Your user name. Optional: the token says who you are, and a different name is refused. |
 | `password` | | Your token, from `ambitdb user add`. Empty for a server without users. |
 | `tls` | `false` | `true` to use TLS. Required by servers started with `--tls-cert`. |
@@ -103,7 +113,8 @@ properties (DataGrip's **Advanced** tab), which win over the URL.
 | the answer's summary line | an `SQLWarning` on the statement and the result set |
 | error codes | SQLState: `syntax` 42000, `not_found` 42704, `invalid` 22023, connection errors 08xxx |
 | `reload` | `execute` returns `false`, update count 0 |
-| the connection's database | `getCatalog()`, and the one row of `getCatalogs()` |
+| databases | catalogs: `getCatalogs()` lists those the user may open, `getCatalog()` / `setCatalog()` the one queries run on |
+| a database's types of things and kinds of connections | schemas `things` and `connections`, with one table each, for browsing |
 | the logged-in user | `getMetaData().getUserName()` |
 
 AmbitDB is read-only over the network and has no transactions: auto-commit is always on and

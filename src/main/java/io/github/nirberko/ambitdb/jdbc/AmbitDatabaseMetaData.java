@@ -240,15 +240,17 @@ public final class AmbitDatabaseMetaData extends BaseDatabaseMetaData {
 
     @Override
     public ResultSet getSchemas(String catalog, String schemaPattern) throws SQLException {
-        String db = connection.welcome().database();
         List<Object[]> rows = new ArrayList<>();
-        if (catalogMatches(catalog)) {
+        for (String db : catalogs(catalog)) {
             for (String schema : List.of(CONNECTIONS, THINGS)) {
                 if (Like.matches(schemaPattern, schema)) {
                     rows.add(new Object[] {schema, db});
                 }
             }
         }
+        // JDBC orders schemas by catalog, then name.
+        rows.sort(java.util.Comparator.comparing((Object[] r) -> r[1] == null ? "" : (String) r[1])
+                .thenComparing(r -> (String) r[0]));
         return AmbitResultSet.ofList(columns("getSchemas"), rows);
     }
 
@@ -258,14 +260,13 @@ public final class AmbitDatabaseMetaData extends BaseDatabaseMetaData {
         return AmbitResultSet.ofList(columns("getTableTypes"), rows);
     }
 
-    /** One entry per type of thing and kind of connection, from the server's {@code stats}. */
+    /** One entry per type of thing and kind of connection, from each database's {@code stats}. */
     @Override
     public ResultSet getTables(String catalog, String schemaPattern, String tablePattern, String[] types)
             throws SQLException {
         List<Object[]> rows = new ArrayList<>();
-        if (catalogMatches(catalog)) {
-            String db = connection.welcome().database();
-            for (Entry e : entries()) {
+        for (String db : catalogs(catalog)) {
+            for (Entry e : entries(db)) {
                 if (Like.matches(schemaPattern, e.schema)
                         && Like.matches(tablePattern, e.name)
                         && (types == null || List.of(types).contains(e.tableType()))) {
@@ -273,6 +274,11 @@ public final class AmbitDatabaseMetaData extends BaseDatabaseMetaData {
                 }
             }
         }
+        // JDBC orders tables by type, then catalog, schema and name.
+        rows.sort(java.util.Comparator.comparing((Object[] r) -> (String) r[3])
+                .thenComparing(r -> r[0] == null ? "" : (String) r[0])
+                .thenComparing(r -> (String) r[1])
+                .thenComparing(r -> (String) r[2]));
         return AmbitResultSet.ofList(columns("getTables"), rows);
     }
 
@@ -281,9 +287,8 @@ public final class AmbitDatabaseMetaData extends BaseDatabaseMetaData {
     public ResultSet getColumns(String catalog, String schemaPattern, String tablePattern, String columnPattern)
             throws SQLException {
         List<Object[]> rows = new ArrayList<>();
-        if (catalogMatches(catalog)) {
-            String db = connection.welcome().database();
-            for (Entry e : entries()) {
+        for (String db : catalogs(catalog)) {
+            for (Entry e : entries(db)) {
                 if (!Like.matches(schemaPattern, e.schema) || !Like.matches(tablePattern, e.name)) {
                     continue;
                 }
@@ -314,10 +319,24 @@ public final class AmbitDatabaseMetaData extends BaseDatabaseMetaData {
         return new Object[] {name, (long) type, typeName, remark};
     }
 
-    /** Whether a catalog argument names this connection's database (or does not filter). */
-    private boolean catalogMatches(String catalog) {
-        String db = connection.welcome().database();
-        return catalog == null || catalog.isEmpty() || catalog.equals(db);
+    /**
+     * The databases a catalog argument covers. JDBC: null does not filter (every database the
+     * user may open); a name is that database; "" means "without a catalog", which for AmbitDB
+     * is the connection's current database.
+     */
+    private List<String> catalogs(String catalog) throws SQLException {
+        String current = connection.getCatalog();
+        if (catalog == null) {
+            List<String> all = connection.databases();
+            if (all.isEmpty()) {
+                return java.util.Collections.singletonList(current);
+            }
+            return all;
+        }
+        if (catalog.isEmpty()) {
+            return java.util.Collections.singletonList(current);
+        }
+        return connection.databases().contains(catalog) ? List.of(catalog) : List.of();
     }
 
     /** One type of thing or kind of connection, and how many there are. */
@@ -331,26 +350,46 @@ public final class AmbitDatabaseMetaData extends BaseDatabaseMetaData {
         }
     }
 
-    /** Types and kinds with their counts, from {@code stats}: rows of (thing|connection, label, count). */
-    private List<Entry> entries() throws SQLException {
+    /**
+     * Types and kinds in database {@code db} (null: the current one) with their counts, from
+     * {@code stats}: rows of (thing|connection, label, count).
+     */
+    private List<Entry> entries(String db) throws SQLException {
         List<Entry> out = new ArrayList<>();
-        for (Object[] row : connection.fetchAll("stats")) {
+        for (Object[] row : connection.fetchAll(db, "stats")) {
             String schema = "thing".equals(row[0]) ? THINGS : CONNECTIONS;
             out.add(new Entry(schema, (String) row[1], row[2] == null ? 0 : (Long) row[2]));
         }
-        // JDBC orders tables by type, then schema, then name.
-        out.sort(java.util.Comparator.comparing(Entry::tableType).thenComparing(Entry::schema).thenComparing(Entry::name));
         return out;
     }
 
     // ------------------------------------------------------------------ catalog questions
 
-    /** The database this connection uses, as the one catalog. */
+    /** Every database this user may open on the server. */
     @Override
     public ResultSet getCatalogs() throws SQLException {
-        String db = connection.welcome().database();
-        List<Object[]> rows = db == null ? List.of() : List.<Object[]>of(new Object[] {db});
+        List<Object[]> rows = new ArrayList<>();
+        for (String db : connection.databases()) {
+            rows.add(new Object[] {db});
+        }
+        rows.sort(java.util.Comparator.comparing(r -> (String) r[0]));
         return AmbitResultSet.ofList(columns("getCatalogs"), rows);
+    }
+
+    /** Names such as {@code acme.things.key}: a database, then a schema, then a type or kind. */
+    @Override
+    public boolean isCatalogAtStart() {
+        return true;
+    }
+
+    @Override
+    public boolean supportsCatalogsInDataManipulation() {
+        return true;
+    }
+
+    @Override
+    public boolean supportsCatalogsInTableDefinitions() {
+        return true;
     }
 
     /** The three kinds of value AmbitDB answers with. */

@@ -45,7 +45,7 @@ public class AmbitStatement extends BaseStatement {
         }
         ToolQueries.Browse browse = ToolQueries.browse(line);
         if (browse != null) {
-            return run(browse.query(), List.of(browse.label()));
+            return run(browse.catalog(), browse.query(), List.of(browse.label()));
         }
         String readOnly = ToolQueries.edit(line);
         if (readOnly != null) {
@@ -90,13 +90,18 @@ public class AmbitStatement extends BaseStatement {
 
     /** Sends one query line and sets up the result set or update count. */
     boolean run(String line, List<String> params) throws SQLException {
+        return run(null, line, params);
+    }
+
+    /** The same, on the database {@code database} (null: the connection's current one). */
+    boolean run(String database, String line, List<String> params) throws SQLException {
         closeResultSet();
         updateCount = -1;
         warnings = null;
         if (line.isEmpty()) {
             throw new SQLException("the query is empty", "42000");
         }
-        Answer answer = connection.run(line, params);
+        Answer answer = connection.run(database, line, params);
         if (answer.columns() == null) {
             if (answer.done() != null && answer.done().note() != null) {
                 addWarning(answer.done().note());

@@ -22,7 +22,12 @@ import java.util.Properties;
 import java.util.concurrent.Executor;
 
 /**
- * One session with an AmbitDB server.
+ * One connection to an AmbitDB server, and through it to every database the user may open.
+ *
+ * <p>The protocol ties a session to one database, so the connection keeps one session per
+ * database it has used: the one it started on, and one more for each database chosen with
+ * {@link #setCatalog} or read by the database tree. {@link #getCatalog} is the database queries
+ * run on.
  *
  * <p>AmbitDB is read-only over the network and has no transactions: auto-commit is always on,
  * {@code commit} and {@code rollback} do nothing, and the isolation level is "none".
@@ -31,11 +36,17 @@ import java.util.concurrent.Executor;
  * and drops the rest of that result set first, and closes it.
  */
 public final class AmbitConnection extends BaseConnection {
-    private final Client client;
+    /** The session queries run on: the database {@link #getCatalog} names. */
+    private Client client;
+    /** Every open session, by database name ("" for a 1.0 server, which has no names). */
+    private final Map<String, Client> sessions = new java.util.LinkedHashMap<>();
+    /** The result set still reading from each session, if any. */
+    private final Map<Client, AmbitResultSet> open = new java.util.IdentityHashMap<>();
+    /** The session of the last query sent, for {@link #opened}. */
+    private Client lastRun;
     private final ConnectionUrl url;
     private final Properties clientInfo = new Properties();
     private SQLWarning warnings;
-    private AmbitResultSet open;
     private boolean closed;
     private int networkTimeoutMs;
 
@@ -43,23 +54,39 @@ public final class AmbitConnection extends BaseConnection {
         this.client = client;
         this.url = url;
         this.networkTimeoutMs = url.socketTimeoutMs();
+        sessions.put(nameOf(client), client);
         Welcome w = client.welcome();
         if (w.warning() != null) {
             addWarning("server: " + w.warning());
         }
     }
 
+    private static String nameOf(Client c) {
+        String db = c.welcome().database();
+        return db == null ? "" : db;
+    }
+
     // ------------------------------------------------------------------ running queries
 
-    /** Sends one query line and returns its answer, after closing any result set still open. */
+    /** Sends one query line on the current database and returns its answer. */
     synchronized Answer run(String line, List<String> params) throws SQLException {
+        return run(null, line, params);
+    }
+
+    /**
+     * Sends one query line on {@code database} (null: the current one) and returns its answer,
+     * after closing any result set still reading from that database's session.
+     */
+    synchronized Answer run(String database, String line, List<String> params) throws SQLException {
         checkOpen();
-        if (open != null) {
-            open.closeFromConnection();
-            open = null;
+        Client c = session(database);
+        AmbitResultSet previous = open.remove(c);
+        if (previous != null) {
+            previous.closeFromConnection();
         }
+        lastRun = c;
         try {
-            Answer a = client.query(line, params);
+            Answer a = c.query(line, params);
             takeNotices();
             return a;
         } catch (ServerException e) {
@@ -71,11 +98,11 @@ public final class AmbitConnection extends BaseConnection {
     }
 
     /**
-     * Runs a query for the driver itself (such as {@code stats} for the database tree) and reads
-     * every row at once. Like any query, it closes a result set still open on this connection.
+     * Runs a query for the driver itself (such as {@code stats} for the database tree) on
+     * {@code database} (null: the current one) and reads every row at once.
      */
-    synchronized List<Object[]> fetchAll(String line) throws SQLException {
-        Answer a = run(line, List.of());
+    synchronized List<Object[]> fetchAll(String database, String line) throws SQLException {
+        Answer a = run(database, line, List.of());
         List<Object[]> rows = new java.util.ArrayList<>();
         try {
             for (Object[] row = a.nextRow(); row != null; row = a.nextRow()) {
@@ -90,22 +117,71 @@ public final class AmbitConnection extends BaseConnection {
         return rows;
     }
 
-    /** Records the result set that is now reading from the connection. */
+    synchronized List<Object[]> fetchAll(String line) throws SQLException {
+        return fetchAll(null, line);
+    }
+
+    /** Records the result set that is now reading from the session of the last query. */
     synchronized void opened(AmbitResultSet rs) {
-        open = rs;
+        if (lastRun != null) {
+            open.put(lastRun, rs);
+        }
     }
 
     synchronized void finished(AmbitResultSet rs) {
-        if (open == rs) {
-            open = null;
-        }
+        open.values().removeIf(r -> r == rs);
         takeNotices();
+    }
+
+    /**
+     * The session for {@code database}: the current one for null or the current name, an open
+     * one, or a new one. A session the server dropped is opened again.
+     */
+    private Client session(String database) throws SQLException {
+        if (database == null || database.equals(nameOf(client))) {
+            return client;
+        }
+        Client c = sessions.get(database);
+        if (c != null && c.isBroken()) {
+            sessions.remove(database);
+            open.remove(c);
+            c = null;
+        }
+        if (c == null) {
+            c = AmbitDriver.open(url, database);
+            if (networkTimeoutMs > 0) {
+                try {
+                    c.setTimeout(networkTimeoutMs);
+                } catch (SocketException e) {
+                    throw Errors.io(e);
+                }
+            }
+            sessions.put(database, c);
+        }
+        return c;
+    }
+
+    /**
+     * The databases this user may open, from the server's {@code databases} command. A 1.0
+     * server has no such command and only the database of this connection.
+     */
+    synchronized List<String> databases() throws SQLException {
+        if (client.welcome().minor() < 1) {
+            return client.welcome().database() == null ? List.of() : List.of(client.welcome().database());
+        }
+        List<String> names = new java.util.ArrayList<>();
+        for (Object[] row : fetchAll("databases")) {
+            names.add((String) row[0]);
+        }
+        return names;
     }
 
     /** Server notices (such as "the database was reloaded") become connection warnings. */
     private void takeNotices() {
-        for (String n : client.takeNotices()) {
-            addWarning("server: " + n);
+        for (Client c : sessions.values()) {
+            for (String n : c.takeNotices()) {
+                addWarning("server: " + n);
+            }
         }
     }
 
@@ -118,7 +194,8 @@ public final class AmbitConnection extends BaseConnection {
         }
     }
 
-    Welcome welcome() {
+    /** The Welcome of the current database's session. */
+    synchronized Welcome welcome() {
         return client.welcome();
     }
 
@@ -252,21 +329,25 @@ public final class AmbitConnection extends BaseConnection {
     // ------------------------------------------------------------------ catalogs and settings
 
     /**
-     * A connection keeps the database it opened. Asking for another one leaves a warning: open
-     * a new connection with that database in the URL instead.
+     * Makes {@code catalog} the database later queries run on, opening a session to it the first
+     * time. Result sets already open keep reading from their own database.
      */
     @Override
-    public void setCatalog(String catalog) {
-        String current = getCatalog();
-        if (catalog != null && !catalog.isEmpty() && current != null && !catalog.equals(current)) {
-            addWarning("this connection stays on the database '" + current
-                    + "'; open another connection to use '" + catalog + "'");
+    public synchronized void setCatalog(String catalog) throws SQLException {
+        checkOpen();
+        if (catalog == null || catalog.isEmpty()) {
+            return;
         }
+        if (client.welcome().minor() < 1) {
+            addWarning("this server (protocol 1.0) serves one database; the connection stays on it");
+            return;
+        }
+        client = session(catalog);
     }
 
-    /** The database this connection uses (protocol 1.1), or {@code null} from a 1.0 server. */
+    /** The database queries run on (protocol 1.1), or {@code null} from a 1.0 server. */
     @Override
-    public String getCatalog() {
+    public synchronized String getCatalog() {
         return client.welcome().database();
     }
 
@@ -345,9 +426,9 @@ public final class AmbitConnection extends BaseConnection {
         if (closed || client.isBroken()) {
             return false;
         }
-        if (open != null) {
-            open.closeFromConnection();
-            open = null;
+        AmbitResultSet previous = open.remove(client);
+        if (previous != null) {
+            previous.closeFromConnection();
         }
         try {
             int before = networkTimeoutMs;
@@ -370,7 +451,9 @@ public final class AmbitConnection extends BaseConnection {
     public void setNetworkTimeout(Executor executor, int milliseconds) throws SQLException {
         checkOpen();
         try {
-            client.setTimeout(milliseconds);
+            for (Client c : sessions.values()) {
+                c.setTimeout(milliseconds);
+            }
             networkTimeoutMs = milliseconds;
         } catch (SocketException e) {
             throw Errors.io(e);
@@ -388,14 +471,21 @@ public final class AmbitConnection extends BaseConnection {
             return;
         }
         closed = true;
-        if (open != null) {
-            open.markClosed();
-            open = null;
+        for (AmbitResultSet rs : open.values()) {
+            rs.markClosed();
         }
-        try {
-            client.close();
-        } catch (IOException e) {
-            throw Errors.io(e);
+        open.clear();
+        IOException failure = null;
+        for (Client c : sessions.values()) {
+            try {
+                c.close();
+            } catch (IOException e) {
+                failure = e;
+            }
+        }
+        sessions.clear();
+        if (failure != null) {
+            throw Errors.io(failure);
         }
     }
 

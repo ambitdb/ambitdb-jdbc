@@ -87,20 +87,23 @@ class TextAndUrlTest {
         assertTrue(ToolQueries.isSelectOne("SELECT 1 AS x"));
         assertFalse(ToolQueries.isSelectOne("select 2"));
 
-        assertEquals(new ToolQueries.Browse(false, "key", 501L), ToolQueries.browse("SELECT t.* FROM things.key t LIMIT 501"));
-        assertEquals(new ToolQueries.Browse(true, "member of", 501L),
+        assertEquals(new ToolQueries.Browse(null, false, "key", 501L), ToolQueries.browse("SELECT t.* FROM things.key t LIMIT 501"));
+        assertEquals(new ToolQueries.Browse("acme", true, "member of", 501L),
                 ToolQueries.browse("SELECT t.* FROM acme.connections.\"member of\" t LIMIT 501"));
-        assertEquals(new ToolQueries.Browse(true, "say \"hi\"", null),
+        assertEquals(new ToolQueries.Browse(null, true, "say \"hi\"", null),
                 ToolQueries.browse("select * from \"connections\".\"say \"\"hi\"\"\""));
-        assertEquals(new ToolQueries.Browse(false, "person", 10L), ToolQueries.browse("select * from things.person limit 10"));
+        assertEquals(new ToolQueries.Browse(null, false, "person", 10L), ToolQueries.browse("select * from things.person limit 10"));
         assertEquals("list connections $1 limit 501", ToolQueries.browse("SELECT t.* FROM connections.uses t LIMIT 501").query());
 
-        // Catalog prefixes, quoted or not.
-        assertEquals(new ToolQueries.Browse(true, "member of", null),
+        // Catalog prefixes, quoted or not, name the database to browse.
+        assertEquals(new ToolQueries.Browse("acme", true, "member of", null),
                 ToolQueries.browse("SELECT * FROM acme.things.\"member of\"".replace("things", "connections")));
-        assertEquals(new ToolQueries.Browse(false, "key", 501L),
+        assertEquals(new ToolQueries.Browse("acme", false, "key", 501L),
                 ToolQueries.browse("SELECT t.* FROM \"acme\".\"things\".\"key\" t LIMIT 501"));
-        assertEquals(new ToolQueries.Browse(false, "key", null), ToolQueries.browse("select * from my-db.things.key"));
+        assertEquals(new ToolQueries.Browse("my-db", false, "key", null), ToolQueries.browse("select * from my-db.things.key"));
+        assertEquals(new ToolQueries.Browse("odd \"db\"", false, "key", null),
+                ToolQueries.browse("select * from \"odd \"\"db\"\"\".things.key"));
+        assertEquals(new ToolQueries.Browse("prod.eu", false, "key", null), ToolQueries.browse("select * from prod.eu.things.key"));
 
         // What tools send to sort, filter, count or page a grid gets a clear reason, not "unknown command".
         assertTrue(ToolQueries.unsupported("SELECT t.* FROM things.key t ORDER BY t.name LIMIT 501").contains("sort or filter"));
